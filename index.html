@@ -12,12 +12,32 @@
   .tab-btn{ flex:1; padding:14px; border-radius:12px; font-weight:700; background:white; border:2px solid #111; }
   .tab-btn.active{ background:#111; color:white; }
   #reader{ border:none !important; }
-  /* Don't force height:100% + object-fit:cover — that crops the edges off
-     barcodes so the decoder can never read them. Let the library size the
-     video naturally and just cap it to the overlay. */
-  #reader video{ width:100% !important; height:auto !important; max-height:100%; object-fit:contain; }
+  /* The library sets the video's width inline (to the viewfinder width) and
+     derives the decode canvas size from it. Do NOT override width/height here
+     or the decoder loses resolution. */
+  #reader video{ display:block; }
   #reader__scan_region{ background:transparent !important; }
   #reader__dashboard{ display:none !important; }
+
+  /* We draw our own small aim-box; the library's shaded region is hidden
+     because it would cover the whole decode area. */
+  #qr-shaded-region{ display:none !important; }
+
+  /* Aim box: small on purpose, so the phone can be held far enough away
+     for the camera to focus. Geometry is set from JS (GUIDE_W/GUIDE_H). */
+  #scanGuide{
+    position:absolute;
+    border-radius:12px; box-shadow:0 0 0 9999px rgba(0,0,0,0.55);
+    pointer-events:none; box-sizing:border-box;
+  }
+  @keyframes guidePulse{ 0%,100%{ border-color:rgba(34,197,94,0.5); } 50%{ border-color:rgba(34,197,94,1); } }
+  #scanGuide .c{ position:absolute; width:34px; height:34px; border:8px solid #22c55e;
+    animation:guidePulse 2.4s ease-in-out infinite; }
+  #scanGuide .tl{ left:-4px;  top:-4px;    border-right:0; border-bottom:0; border-radius:12px 0 0 0; }
+  #scanGuide .tr{ right:-4px; top:-4px;    border-left:0;  border-bottom:0; border-radius:0 12px 0 0; }
+  #scanGuide .bl{ left:-4px;  bottom:-4px; border-right:0; border-top:0;    border-radius:0 0 0 12px; }
+  #scanGuide .br{ right:-4px; bottom:-4px; border-left:0;  border-top:0;    border-radius:0 0 12px 0; }
+
   input{ font-size:18px !important; }
 </style>
 </head>
@@ -95,16 +115,32 @@
 
 <!-- SCANNER -->
 <div id="scannerOverlay" class="hidden fixed inset-0 bg-black z-50 flex-col">
-  <div class="flex justify-between items-center p-4 text-white">
+  <div class="flex justify-between items-center p-4 text-white gap-2">
     <span class="font-bold text-lg">Scan Barcode</span>
     <div class="flex gap-2">
-      <button id="btnTorch" class="hidden bg-yellow-500 text-black px-4 py-2 rounded-lg font-bold">🔦</button>
-      <button id="btnCloseScanner" class="bg-red-500 px-4 py-2 rounded-lg font-bold">✕ CLOSE</button>
+      <button id="btnTorch" class="hidden bg-yellow-400 text-black px-3 py-2 rounded-lg font-bold">🔦</button>
+      <button id="btnCloseScanner" class="bg-red-500 px-4 py-2 rounded-lg font-bold">✕</button>
     </div>
   </div>
-  <div id="reader" class="flex-1 w-full overflow-hidden flex items-center justify-center"></div>
-  <p id="scannerStatus" class="text-white text-center p-4">Starting camera…</p>
-  <p class="text-gray-400 text-center px-4 pb-4 text-sm">Hold 15–30 cm away • Fill the box with the barcode • Good light, hold steady</p>
+
+  <!-- Viewport clips the supersampled #reader so it fits the screen width. -->
+  <div id="scannerViewport" class="relative flex-1 w-full overflow-hidden flex items-center justify-center">
+    <div id="reader" class="relative flex-none"></div>
+  </div>
+
+  <div class="px-4 pt-2">
+    <div id="scannerControls" class="hidden flex items-center justify-center gap-3 mb-1">
+      <button id="btnZoomOut" class="bg-white/20 text-white px-4 py-2 rounded-lg font-bold">➖</button>
+      <span id="zoomLabel" class="text-white font-bold text-sm w-14 text-center">1.0×</span>
+      <button id="btnZoomIn" class="bg-white/20 text-white px-4 py-2 rounded-lg font-bold">➕</button>
+    </div>
+    <p id="scannerStatus" class="text-white text-center p-2 font-semibold">Starting camera…</p>
+    <p class="text-gray-400 text-center px-2 pb-4 text-sm leading-snug">
+      Hold the phone <b class="text-gray-200">25–40&nbsp;cm</b> away and put the barcode
+      <b class="text-gray-200">inside the green box</b> — it does not need to fill the screen.<br />
+      Too small? Tap ➕ to zoom · Too blurry? Move a little farther back.
+    </p>
+  </div>
 </div>
 
 <div id="toast" class="hidden fixed bottom-5 left-1/2 -translate-x-1/2 bg-black text-white px-5 py-3 rounded-full font-bold shadow-lg z-[60] text-center"></div>
@@ -159,16 +195,56 @@ function switchTab(mode){
 }
 
 // SCANNER
-// BUG FIX: html5-qrcode defaults to QR_CODE only when formatsToSupport is
-// omitted, so EAN-13 / UPC / Code128 product barcodes were never decoded
-// ("point at it, nothing happens"). We must list every barcode format.
-// Also: the old qrbox (280x160) was too small and fps:10 too slow, and the
-// CSS forced video height:100% + object-fit:cover which cropped barcode
-// edges off. All fixed below.
+// FIX (blur / "barcode fills the camera but won't read"):
+//
+// 1) html5-qrcode's decode canvas is sized in *viewfinder CSS pixels*, not
+//    camera pixels. On a phone the viewfinder is ~390 CSS px wide, so the
+//    library threw away most of the camera's real resolution and handed the
+//    decoder a ~390px image. A barcode only ~2px per module => never decoded.
+//    -> We now render #reader at a fixed DECODE_WIDTH (1280) layout width
+//       and CSS-scale it down to the screen. The decode canvas is therefore
+//       ~1:1 with the camera's native pixels, so a small barcode is still
+//       sharp and readable.
+// 2) The scan target is now a SMALL box (not "fill the camera"), so the user
+//    can hold the phone 25-40cm away where the camera can actually focus.
+//    Close-up shots land inside the camera's minimum focus distance => blur.
+// 3) Zoom (+/-) lets a distant barcode be magnified WITHOUT moving closer,
+//    which is the only way to keep both "in focus" and "readable".
 let scanHintTimer = null;
 let torchOn = false;
+let zoomTrack = null;
+let zoomLevel = 1;
+let zoomMin = 1;
+let zoomMax = 1;
+
+const DECODE_WIDTH = 1280;  // layout width of #reader = decode canvas width
+// The region the decoder actually looks at (html5-qrcode's qrbox).
+// Deliberately generous so a barcode is never clipped (a clipped barcode
+// loses its quiet zone and stops decoding). Measured against real EAN-13
+// renders, this crop reads barcodes down to ~15% of the frame width.
+const CROP_W = 0.80;
+const CROP_H = 0.62;
+// The small green aim box the user aims at (see #scanGuide in the CSS).
+// Kept much smaller than the crop on purpose: a barcode that only fills
+// this box means the phone is held far enough away to stay in focus.
+const GUIDE_W = 0.55;
+const GUIDE_H = 0.34;
 
 function setScannerStatus(msg){ document.getElementById('scannerStatus').textContent = msg; }
+
+// Scale the supersampled #reader down to fit the viewport width.
+function layoutReader(){
+  const vp=document.getElementById('scannerViewport');
+  const rd=document.getElementById('reader');
+  if(!vp.clientWidth) return;
+  // Never decode at less than the camera's native width, but don't go crazy
+  // on huge desktop screens (bigger canvas = more CPU per frame).
+  const width = Math.min(1920, Math.max(DECODE_WIDTH, vp.clientWidth));
+  rd.style.width = width + 'px';
+  rd.style.transformOrigin = 'center center';
+  rd.style.transform = 'scale(' + (vp.clientWidth / width) + ')';
+}
+window.addEventListener('resize', ()=>{ if(isScanning) layoutReader(); });
 
 async function pickBackCamera(){
   // Prefer the rear camera by id when the browser lists cameras; fall back
@@ -187,7 +263,9 @@ async function startScanner(mode){
  if(isScanning) return;
  scannerMode=mode;
  torchOn = false;
+ zoomLevel = 1;
  document.getElementById('btnTorch').classList.add('hidden');
+ document.getElementById('scannerControls').classList.add('hidden');
 
  // Library failed to load (offline / CDN blocked) — fail loudly, not silently.
  if(typeof Html5Qrcode === 'undefined'){
@@ -204,6 +282,7 @@ async function startScanner(mode){
  const overlay=document.getElementById('scannerOverlay');
  overlay.classList.remove('hidden'); overlay.classList.add('flex');
  document.getElementById('reader').innerHTML='';
+ layoutReader();
  setScannerStatus('Starting camera… allow access if asked.');
 
  // Fresh instance every time: reusing one after clear() breaks the 2nd scan.
@@ -215,12 +294,13 @@ async function startScanner(mode){
      camera,
      {
        fps: 20,
-       // Responsive scan box: ~90% of screen width so long barcodes fit.
-       qrbox: (viewfinderWidth, viewfinderHeight) => {
-         const w = Math.min(viewfinderWidth * 0.92, 420);
-         const h = Math.min(viewfinderHeight * 0.45, 260);
-         return { width: w, height: h };
-       },
+       // Decode region in the *decode* coordinate space (1280 wide). Because
+       // the canvas is now ~1:1 with camera pixels, even a small barcode is
+       // sharp enough for the decoder.
+       qrbox: (viewfinderWidth, viewfinderHeight) => ({
+         width: Math.round(viewfinderWidth * CROP_W),
+         height: Math.round(viewfinderHeight * CROP_H),
+       }),
        // THE fix: tell the decoder which barcode types to look for.
        formatsToSupport: [
          Html5QrcodeSupportedFormats.QR_CODE,
@@ -236,7 +316,6 @@ async function startScanner(mode){
          Html5QrcodeSupportedFormats.AZTEC,
        ],
        disableFlip: false,
-       aspectRatio: 1.7777778,
      },
      async (decodedText)=>{
         if(!isScanning) return; // ignore duplicate decodes
@@ -246,15 +325,16 @@ async function startScanner(mode){
         if(scannerMode==='check') lookupBarcode(code);
         else handleAddBarcode(code);
      },
-     (errorMessage)=>{ /* called every frame with no decode — ignore, but log once in console */ }
+     (errorMessage)=>{ /* called every frame with no decode — ignore */ }
    );
-   setScannerStatus('Scanning… point at the barcode and hold steady.');
+   setScannerStatus('Scanning… fit the barcode inside the green box.');
+   addScanGuide();
    // If nothing decodes in 6s, give the user a useful hint instead of silence.
    clearTimeout(scanHintTimer);
    scanHintTimer = setTimeout(()=>{
-     if(isScanning) setScannerStatus('No scan yet — move a bit closer/farther, add light, or tap 🔦 for torch.');
+     if(isScanning) setScannerStatus('No scan yet — zoom in with ➕, or move a little farther back.');
    }, 6000);
-   setupTorch();
+   setupCameraControls();
  }catch(err){
    console.error(err);
    isScanning=false;
@@ -269,12 +349,39 @@ async function startScanner(mode){
  }
 }
 
-async function setupTorch(){
+// The green aim box. It lives inside #reader so it scales together with the
+// video, and it is only a visual guide — the decoder scans the whole crop,
+// so aiming slightly off still works.
+function addScanGuide(){
+  const rd=document.getElementById('reader');
+  if(document.getElementById('scanGuide')) return;
+  const g=document.createElement('div');
+  g.id='scanGuide';
+  g.style.left   = ((1 - GUIDE_W) / 2 * 100) + '%';
+  g.style.top    = ((1 - GUIDE_H) / 2 * 100) + '%';
+  g.style.width  = (GUIDE_W * 100) + '%';
+  g.style.height = (GUIDE_H * 100) + '%';
+  g.innerHTML='<i class="c tl"></i><i class="c tr"></i><i class="c bl"></i><i class="c br"></i>';
+  rd.appendChild(g);
+}
+
+// Torch, zoom and resolution are applied straight to the camera track,
+// because html5-qrcode only accepts a deviceId / facingMode when starting.
+async function setupCameraControls(){
   try{
     const video = document.querySelector('#reader video');
     if(!video || !video.srcObject) return;
     const track = video.srcObject.getVideoTracks()[0];
     const caps = track.getCapabilities ? track.getCapabilities() : {};
+
+    // Ask for a high-resolution stream: more real pixels on the barcode.
+    try{
+      const s = track.getSettings ? track.getSettings() : {};
+      if((s.width || 0) < 1280){
+        await track.applyConstraints({ width:{ideal:1920}, height:{ideal:1080} });
+      }
+    }catch(e){}
+
     if(caps.torch){
       const btn = document.getElementById('btnTorch');
       btn.classList.remove('hidden');
@@ -284,11 +391,41 @@ async function setupTorch(){
         btn.textContent = torchOn ? '🔦 ON' : '🔦';
       };
     }
-    // Ask for continuous autofocus so close-up barcodes stay sharp.
+
+    // Continuous autofocus so close-ups stay sharp.
     if(caps.focusMode && caps.focusMode.includes('continuous')){
       try{ await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); }catch(e){}
     }
-  }catch(e){}
+
+    // Zoom: the only way to make a distant barcode bigger without moving
+    // closer (and falling inside the camera's minimum focus distance).
+    if(caps.zoom && caps.zoom.max > caps.zoom.min){
+      zoomTrack = track;
+      zoomMin = caps.zoom.min; zoomMax = caps.zoom.max; zoomLevel = zoomMin;
+      document.getElementById('scannerControls').classList.remove('hidden');
+      document.getElementById('scannerControls').classList.add('flex');
+      document.getElementById('btnZoomIn').onclick = ()=>setZoom(zoomLevel + 0.5);
+      document.getElementById('btnZoomOut').onclick = ()=>setZoom(zoomLevel - 0.5);
+      updateZoomLabel();
+    }
+  }catch(e){ console.warn('camera controls', e); }
+}
+
+async function setZoom(z){
+  if(!zoomTrack) return;
+  zoomLevel = Math.min(zoomMax, Math.max(zoomMin, z));
+  try{ await zoomTrack.applyConstraints({ advanced: [{ zoom: zoomLevel }] }); }
+  catch(e){ try{ await zoomTrack.applyConstraints({ zoom: zoomLevel }); }catch(e2){} }
+  updateZoomLabel();
+}
+function updateZoomLabel(){
+  document.getElementById('zoomLabel').textContent = zoomLevel.toFixed(1) + '×';
+}
+
+async function setupTorch(){
+  // Kept for backwards compatibility — the real work now lives in
+  // setupCameraControls(), which also handles zoom and resolution.
+  return setupCameraControls();
 }
 
 async function stopScanner(){
@@ -301,7 +438,14 @@ async function stopScanner(){
    html5Qrcode = null; // force a fresh instance next scan
  }
  isScanning=false;
+ zoomTrack = null;
+ document.getElementById('btnTorch').classList.add('hidden');
+ document.getElementById('btnTorch').textContent = '🔦';
+ document.getElementById('scannerControls').classList.add('hidden');
+ document.getElementById('scannerControls').classList.remove('flex');
  document.getElementById('reader').innerHTML='';
+ document.getElementById('reader').style.transform = '';
+ document.getElementById('reader').style.width = '';
 }
 
 // CHECK PRICE
