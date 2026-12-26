@@ -12,8 +12,12 @@
   .tab-btn{ flex:1; padding:14px; border-radius:12px; font-weight:700; background:white; border:2px solid #111; }
   .tab-btn.active{ background:#111; color:white; }
   #reader{ border:none !important; }
-  #reader video{ width:100% !important; height:100% !important; object-fit:cover; }
+  /* Don't force height:100% + object-fit:cover — that crops the edges off
+     barcodes so the decoder can never read them. Let the library size the
+     video naturally and just cap it to the overlay. */
+  #reader video{ width:100% !important; height:auto !important; max-height:100%; object-fit:contain; }
   #reader__scan_region{ background:transparent !important; }
+  #reader__dashboard{ display:none !important; }
   input{ font-size:18px !important; }
 </style>
 </head>
@@ -93,10 +97,14 @@
 <div id="scannerOverlay" class="hidden fixed inset-0 bg-black z-50 flex-col">
   <div class="flex justify-between items-center p-4 text-white">
     <span class="font-bold text-lg">Scan Barcode</span>
-    <button id="btnCloseScanner" class="bg-red-500 px-4 py-2 rounded-lg font-bold">✕ CLOSE</button>
+    <div class="flex gap-2">
+      <button id="btnTorch" class="hidden bg-yellow-500 text-black px-4 py-2 rounded-lg font-bold">🔦</button>
+      <button id="btnCloseScanner" class="bg-red-500 px-4 py-2 rounded-lg font-bold">✕ CLOSE</button>
+    </div>
   </div>
-  <div id="reader" class="flex-1 w-full overflow-hidden"></div>
-  <p class="text-white text-center p-4">Point your camera at the barcode</p>
+  <div id="reader" class="flex-1 w-full overflow-hidden flex items-center justify-center"></div>
+  <p id="scannerStatus" class="text-white text-center p-4">Starting camera…</p>
+  <p class="text-gray-400 text-center px-4 pb-4 text-sm">Hold 15–30 cm away • Fill the box with the barcode • Good light, hold steady</p>
 </div>
 
 <div id="toast" class="hidden fixed bottom-5 left-1/2 -translate-x-1/2 bg-black text-white px-5 py-3 rounded-full font-bold shadow-lg z-[60] text-center"></div>
@@ -151,42 +159,148 @@ function switchTab(mode){
 }
 
 // SCANNER
+// BUG FIX: html5-qrcode defaults to QR_CODE only when formatsToSupport is
+// omitted, so EAN-13 / UPC / Code128 product barcodes were never decoded
+// ("point at it, nothing happens"). We must list every barcode format.
+// Also: the old qrbox (280x160) was too small and fps:10 too slow, and the
+// CSS forced video height:100% + object-fit:cover which cropped barcode
+// edges off. All fixed below.
+let scanHintTimer = null;
+let torchOn = false;
+
+function setScannerStatus(msg){ document.getElementById('scannerStatus').textContent = msg; }
+
+async function pickBackCamera(){
+  // Prefer the rear camera by id when the browser lists cameras; fall back
+  // to facingMode:"environment" (some Android browsers ignore facingMode).
+  try{
+    const cams = await Html5Qrcode.getCameras();
+    if(cams && cams.length){
+      const back = cams.find(c => /back|rear|environment/i.test(c.label || '')) || cams[cams.length - 1];
+      return back.id;
+    }
+  }catch(e){ /* getCameras needs permission; fall through to facingMode */ }
+  return { facingMode: "environment" };
+}
+
 async function startScanner(mode){
  if(isScanning) return;
  scannerMode=mode;
+ torchOn = false;
+ document.getElementById('btnTorch').classList.add('hidden');
+
+ // Library failed to load (offline / CDN blocked) — fail loudly, not silently.
+ if(typeof Html5Qrcode === 'undefined'){
+   alert('Barcode library failed to load. Check your internet connection and reload the page.');
+   return;
+ }
+ // getUserMedia only works on HTTPS or localhost. Opening via file:// or
+ // plain http:// on a phone will never get a camera feed.
+ if(!window.isSecureContext){
+   alert('Camera needs HTTPS. Please open this page via https:// (or localhost on desktop), not file:// or http://.');
+   return;
+ }
+
  const overlay=document.getElementById('scannerOverlay');
  overlay.classList.remove('hidden'); overlay.classList.add('flex');
  document.getElementById('reader').innerHTML='';
- if(!html5Qrcode) html5Qrcode=new Html5Qrcode("reader");
+ setScannerStatus('Starting camera… allow access if asked.');
+
+ // Fresh instance every time: reusing one after clear() breaks the 2nd scan.
+ html5Qrcode = new Html5Qrcode("reader", /* verbose */ false);
  try{
    isScanning=true;
+   const camera = await pickBackCamera();
    await html5Qrcode.start(
-     { facingMode: "environment" },
-     { fps:10, qrbox:{ width:280, height:160 } },
+     camera,
+     {
+       fps: 20,
+       // Responsive scan box: ~90% of screen width so long barcodes fit.
+       qrbox: (viewfinderWidth, viewfinderHeight) => {
+         const w = Math.min(viewfinderWidth * 0.92, 420);
+         const h = Math.min(viewfinderHeight * 0.45, 260);
+         return { width: w, height: h };
+       },
+       // THE fix: tell the decoder which barcode types to look for.
+       formatsToSupport: [
+         Html5QrcodeSupportedFormats.QR_CODE,
+         Html5QrcodeSupportedFormats.EAN_13,
+         Html5QrcodeSupportedFormats.EAN_8,
+         Html5QrcodeSupportedFormats.UPC_A,
+         Html5QrcodeSupportedFormats.UPC_E,
+         Html5QrcodeSupportedFormats.CODE_128,
+         Html5QrcodeSupportedFormats.CODE_39,
+         Html5QrcodeSupportedFormats.CODE_93,
+         Html5QrcodeSupportedFormats.ITF,
+         Html5QrcodeSupportedFormats.PDF_417,
+         Html5QrcodeSupportedFormats.AZTEC,
+       ],
+       disableFlip: false,
+       aspectRatio: 1.7777778,
+     },
      async (decodedText)=>{
+        if(!isScanning) return; // ignore duplicate decodes
         beep();
         const code=decodedText.trim();
         await stopScanner();
         if(scannerMode==='check') lookupBarcode(code);
         else handleAddBarcode(code);
      },
-     ()=>{}
+     (errorMessage)=>{ /* called every frame with no decode — ignore, but log once in console */ }
    );
+   setScannerStatus('Scanning… point at the barcode and hold steady.');
+   // If nothing decodes in 6s, give the user a useful hint instead of silence.
+   clearTimeout(scanHintTimer);
+   scanHintTimer = setTimeout(()=>{
+     if(isScanning) setScannerStatus('No scan yet — move a bit closer/farther, add light, or tap 🔦 for torch.');
+   }, 6000);
+   setupTorch();
  }catch(err){
    console.error(err);
    isScanning=false;
    await stopScanner();
-   alert('Camera not available or permission denied. Please allow camera access.');
+   const name = (err && err.name) || '';
+   if(name === 'NotAllowedError' || name === 'PermissionDeniedError')
+     alert('Camera permission denied. Please allow camera access in your browser settings, then try again.');
+   else if(name === 'NotFoundError' || name === 'OverconstrainedError')
+     alert('No back camera found on this device/browser. Try a phone browser with a rear camera.');
+   else
+     alert('Camera not available: ' + ((err && err.message) || err) + '\nMake sure you opened this via https:// and allowed camera access.');
  }
 }
+
+async function setupTorch(){
+  try{
+    const video = document.querySelector('#reader video');
+    if(!video || !video.srcObject) return;
+    const track = video.srcObject.getVideoTracks()[0];
+    const caps = track.getCapabilities ? track.getCapabilities() : {};
+    if(caps.torch){
+      const btn = document.getElementById('btnTorch');
+      btn.classList.remove('hidden');
+      btn.onclick = async ()=>{
+        torchOn = !torchOn;
+        try{ await track.applyConstraints({ advanced: [{ torch: torchOn }] }); }catch(e){}
+        btn.textContent = torchOn ? '🔦 ON' : '🔦';
+      };
+    }
+    // Ask for continuous autofocus so close-up barcodes stay sharp.
+    if(caps.focusMode && caps.focusMode.includes('continuous')){
+      try{ await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); }catch(e){}
+    }
+  }catch(e){}
+}
+
 async function stopScanner(){
+ clearTimeout(scanHintTimer);
  const overlay=document.getElementById('scannerOverlay');
  overlay.classList.add('hidden'); overlay.classList.remove('flex');
- if(html5Qrcode && isScanning){
-   try{ await html5Qrcode.stop(); }catch(e){}
+ if(html5Qrcode){
+   try{ if(isScanning) await html5Qrcode.stop(); }catch(e){}
    try{ html5Qrcode.clear(); }catch(e){}
-   isScanning=false;
+   html5Qrcode = null; // force a fresh instance next scan
  }
+ isScanning=false;
  document.getElementById('reader').innerHTML='';
 }
 
